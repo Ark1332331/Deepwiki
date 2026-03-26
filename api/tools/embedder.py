@@ -18,6 +18,8 @@ def get_embedder(is_local_ollama: bool = False, use_google_embedder: bool = Fals
     if embedder_type:
         if embedder_type == 'ollama':
             embedder_config = configs["embedder_ollama"]
+        elif embedder_type == 'siliconcloud':
+            embedder_config = configs["embedder_siliconcloud"]
         elif embedder_type == 'google':
             embedder_config = configs["embedder_google"]
         elif embedder_type == 'bedrock':
@@ -35,6 +37,8 @@ def get_embedder(is_local_ollama: bool = False, use_google_embedder: bool = Fals
             embedder_config = configs["embedder_bedrock"]
         elif current_type == 'ollama':
             embedder_config = configs["embedder_ollama"]
+        elif current_type == 'siliconcloud':
+            embedder_config = configs["embedder_siliconcloud"]
         elif current_type == 'google':
             embedder_config = configs["embedder_google"]
         else:

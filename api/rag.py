@@ -229,6 +229,8 @@ IMPORTANT FORMATTING RULES:
         generator_config = get_model_config(self.provider, self.model)
 
         # Set up the main generator
+        model_client_class = generator_config["model_client"]
+        initialize_kwargs = generator_config.get("initialize_kwargs") or {}
         self.generator = adal.Generator(
             template=RAG_TEMPLATE,
             prompt_kwargs={
@@ -237,7 +239,7 @@ IMPORTANT FORMATTING RULES:
                 "system_prompt": system_prompt,
                 "contexts": None,
             },
-            model_client=generator_config["model_client"](),
+            model_client=model_client_class(**initialize_kwargs) if initialize_kwargs else model_client_class(),
             model_kwargs=generator_config["model_kwargs"],
             output_processors=data_parser,
         )

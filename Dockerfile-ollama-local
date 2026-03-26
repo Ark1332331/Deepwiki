@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1-labs
-
 FROM node:20-alpine AS node_base
 
 FROM node_base AS node_deps
@@ -10,7 +8,9 @@ RUN npm ci --legacy-peer-deps
 FROM node_base AS node_builder
 WORKDIR /app
 COPY --from=node_deps /app/node_modules ./node_modules
-COPY --exclude=./api . .
+COPY package.json package-lock.json next.config.ts tsconfig.json tailwind.config.js postcss.config.mjs ./
+COPY src/ ./src/
+COPY public/ ./public/
 RUN NODE_ENV=production npm run build
 
 FROM python:3.11-slim AS py_deps
@@ -96,11 +96,9 @@ if [ -f .env ]; then\n\
   export $(grep -v "^#" .env | xargs -r)\n\
 fi\n\
 \n\
-# Check for required environment variables\n\
-if [ -z "$OPENAI_API_KEY" ] || [ -z "$GOOGLE_API_KEY" ]; then\n\
-  echo "Warning: OPENAI_API_KEY and/or GOOGLE_API_KEY environment variables are not set."\n\
-  echo "These are required for DeepWiki to function properly."\n\
-  echo "You can provide them via a mounted .env file or as environment variables when running the container."\n\
+# Basic env sanity check (provider-specific keys are required depending on your selection)\n\
+if [ -z "$OPENAI_API_KEY" ] && [ -z "$GOOGLE_API_KEY" ] && [ -z "$DEEPSEEK_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ -z "$AZURE_OPENAI_API_KEY" ] && [ -z "$SILICONCLOUD_API_KEY" ]; then\n\
+    echo "Warning: No API keys detected. This can be OK for full-local Ollama mode, otherwise set provider-specific keys in .env."\n\
 fi\n\
 \n\
 # Start the API server in the background with the configured port\n\

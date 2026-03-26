@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1-labs
-
 # Build argument for custom certificates directory
 ARG CUSTOM_CERT_DIR="certs"
 
@@ -86,11 +84,9 @@ if [ -f .env ]; then\n\
   export $(grep -v "^#" .env | xargs -r)\n\
 fi\n\
 \n\
-# Check for required environment variables\n\
-if [ -z "$OPENAI_API_KEY" ] || [ -z "$GOOGLE_API_KEY" ]; then\n\
-  echo "Warning: OPENAI_API_KEY and/or GOOGLE_API_KEY environment variables are not set."\n\
-  echo "These are required for DeepWiki to function properly."\n\
-  echo "You can provide them via a mounted .env file or as environment variables when running the container."\n\
+# Basic env sanity check (provider-specific keys are required depending on your selection)\n\
+if [ -z "$OPENAI_API_KEY" ] && [ -z "$GOOGLE_API_KEY" ] && [ -z "$DEEPSEEK_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ -z "$AZURE_OPENAI_API_KEY" ] && [ -z "$SILICONCLOUD_API_KEY" ]; then\n\
+    echo "Warning: No API keys detected. Set provider-specific keys in .env (e.g. OPENAI_API_KEY/GOOGLE_API_KEY/DEEPSEEK_API_KEY/OPENROUTER_API_KEY/AZURE_OPENAI_API_KEY/SILICONCLOUD_API_KEY) or use Ollama for local mode."\n\
 fi\n\
 \n\
 # Start the API server in the background with the configured port\n\

@@ -88,7 +88,10 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                     logger.warning(f"Request exceeds recommended token limit ({tokens} > 7500)")
                     input_too_large = True
 
-        # Create a new RAG instance for this request
+        # Create a new RAG instance for this request.
+        # IMPORTANT: If embedding/RAG preparation fails, we degrade gracefully and continue without retrieval.
+        request_rag = None
+        retriever_ready = False
         try:
             request_rag = RAG(provider=request.provider, model=request.model)
 
@@ -111,22 +114,31 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
                 logger.info(f"Using custom included files: {included_files}")
 
-            request_rag.prepare_retriever(request.repo_url, request.type, request.token, excluded_dirs, excluded_files, included_dirs, included_files)
+            request_rag.prepare_retriever(
+                request.repo_url,
+                request.type,
+                request.token,
+                excluded_dirs,
+                excluded_files,
+                included_dirs,
+                included_files,
+            )
+            retriever_ready = True
             logger.info(f"Retriever prepared for {request.repo_url}")
         except ValueError as e:
             if "No valid documents with embeddings found" in str(e):
                 logger.error(f"No valid embeddings found: {str(e)}")
-                raise HTTPException(status_code=500, detail="No valid document embeddings found. This may be due to embedding size inconsistencies or API errors during document processing. Please try again or check your repository content.")
+                logger.warning("Continuing without retrieval augmentation due to missing/invalid embeddings")
             else:
                 logger.error(f"ValueError preparing retriever: {str(e)}")
-                raise HTTPException(status_code=500, detail=f"Error preparing retriever: {str(e)}")
+                logger.warning("Continuing without retrieval augmentation due to retriever preparation error")
         except Exception as e:
             logger.error(f"Error preparing retriever: {str(e)}")
             # Check for specific embedding-related errors
             if "All embeddings should be of the same size" in str(e):
-                raise HTTPException(status_code=500, detail="Inconsistent embedding sizes detected. Some documents may have failed to embed properly. Please try again.")
+                logger.warning("Continuing without retrieval augmentation due to inconsistent embedding sizes")
             else:
-                raise HTTPException(status_code=500, detail=f"Error preparing retriever: {str(e)}")
+                logger.warning("Continuing without retrieval augmentation due to unexpected retriever preparation error")
 
         # Validate request
         if not request.messages or len(request.messages) == 0:
@@ -137,16 +149,17 @@ async def chat_completions_stream(request: ChatCompletionRequest):
             raise HTTPException(status_code=400, detail="Last message must be from the user")
 
         # Process previous messages to build conversation history
-        for i in range(0, len(request.messages) - 1, 2):
-            if i + 1 < len(request.messages):
-                user_msg = request.messages[i]
-                assistant_msg = request.messages[i + 1]
+        if request_rag is not None:
+            for i in range(0, len(request.messages) - 1, 2):
+                if i + 1 < len(request.messages):
+                    user_msg = request.messages[i]
+                    assistant_msg = request.messages[i + 1]
 
-                if user_msg.role == "user" and assistant_msg.role == "assistant":
-                    request_rag.memory.add_dialog_turn(
-                        user_query=user_msg.content,
-                        assistant_response=assistant_msg.content
-                    )
+                    if user_msg.role == "user" and assistant_msg.role == "assistant":
+                        request_rag.memory.add_dialog_turn(
+                            user_query=user_msg.content,
+                            assistant_response=assistant_msg.content,
+                        )
 
         # Check if this is a Deep Research request
         is_deep_research = False
@@ -188,7 +201,7 @@ async def chat_completions_stream(request: ChatCompletionRequest):
         context_text = ""
         retrieved_documents = None
 
-        if not input_too_large:
+        if not input_too_large and request_rag is not None and retriever_ready:
             try:
                 # If filePath exists, modify the query for RAG to focus on the file
                 rag_query = query
@@ -300,9 +313,10 @@ async def chat_completions_stream(request: ChatCompletionRequest):
 
         # Format conversation history
         conversation_history = ""
-        for turn_id, turn in request_rag.memory().items():
-            if not isinstance(turn_id, int) and hasattr(turn, 'user_query') and hasattr(turn, 'assistant_response'):
-                conversation_history += f"<turn>\n<user>{turn.user_query.query_str}</user>\n<assistant>{turn.assistant_response.response_str}</assistant>\n</turn>\n"
+        if request_rag is not None:
+            for turn_id, turn in request_rag.memory().items():
+                if not isinstance(turn_id, int) and hasattr(turn, 'user_query') and hasattr(turn, 'assistant_response'):
+                    conversation_history += f"<turn>\n<user>{turn.user_query.query_str}</user>\n<assistant>{turn.assistant_response.response_str}</assistant>\n</turn>\n"
 
         # Create the prompt with context
         prompt = f"/no_think {system_prompt}\n\n"
@@ -327,7 +341,12 @@ async def chat_completions_stream(request: ChatCompletionRequest):
 
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
-        model_config = get_model_config(request.provider, request.model)["model_kwargs"]
+        provider_model_config = get_model_config(request.provider, request.model)
+        model_config = provider_model_config["model_kwargs"]
+
+        # Providers that speak the OpenAI chat.completions protocol via our OpenAIClient wrapper.
+        # (e.g. DeepSeek is OpenAI-compatible but uses a different base_url/api_key.)
+        openai_compatible_providers = {"openai", "deepseek"}
 
         if request.provider == "ollama":
             prompt += " /no_think"
@@ -371,29 +390,27 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                 model_kwargs=model_kwargs,
                 model_type=ModelType.LLM
             )
-        elif request.provider == "openai":
-            logger.info(f"Using Openai protocol with model: {request.model}")
+        elif request.provider in openai_compatible_providers:
+            logger.info(f"Using OpenAI-compatible protocol with provider '{request.provider}' and model: {request.model}")
 
-            # Check if an API key is set for Openai
-            if not OPENAI_API_KEY:
+            # For the native OpenAI provider we may rely on OPENAI_API_KEY.
+            # For other OpenAI-compatible providers (e.g. DeepSeek) the key/base_url are expected in initialize_kwargs.
+            initialize_kwargs = provider_model_config.get("initialize_kwargs") or {}
+            if request.provider == "openai" and not OPENAI_API_KEY and not initialize_kwargs.get("api_key"):
                 logger.warning("OPENAI_API_KEY not configured, but continuing with request")
-                # We'll let the OpenAIClient handle this and return an error message
 
-            # Initialize Openai client
-            model = OpenAIClient()
+            model_client_class = provider_model_config["model_client"]
+            model = model_client_class(**initialize_kwargs) if initialize_kwargs else model_client_class()
+
             model_kwargs = {
-                "model": request.model,
+                **model_config,
                 "stream": True,
-                "temperature": model_config["temperature"]
             }
-            # Only add top_p if it exists in the model config
-            if "top_p" in model_config:
-                model_kwargs["top_p"] = model_config["top_p"]
 
             api_kwargs = model.convert_inputs_to_api_kwargs(
                 input=prompt,
                 model_kwargs=model_kwargs,
-                model_type=ModelType.LLM
+                model_type=ModelType.LLM,
             )
         elif request.provider == "bedrock":
             logger.info(f"Using AWS Bedrock with model: {request.model}")
@@ -483,12 +500,12 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                     except Exception as e_openrouter:
                         logger.error(f"Error with OpenRouter API: {str(e_openrouter)}")
                         yield f"\nError with OpenRouter API: {str(e_openrouter)}\n\nPlease check that you have set the OPENROUTER_API_KEY environment variable with a valid API key."
-                elif request.provider == "openai":
+                elif request.provider in openai_compatible_providers:
                     try:
                         # Get the response and handle it properly using the previously created api_kwargs
-                        logger.info("Making Openai API call")
+                        logger.info("Making OpenAI-compatible API call")
                         response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                        # Handle streaming response from Openai
+                        # Handle streaming response from OpenAI-compatible providers
                         async for chunk in response:
                            choices = getattr(chunk, "choices", [])
                            if len(choices) > 0:
@@ -498,8 +515,15 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                                     if text is not None:
                                         yield text
                     except Exception as e_openai:
-                        logger.error(f"Error with Openai API: {str(e_openai)}")
-                        yield f"\nError with Openai API: {str(e_openai)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                        logger.error(f"Error with OpenAI-compatible API: {str(e_openai)}")
+                        # Avoid misleading users of non-OpenAI providers.
+                        if request.provider == "openai":
+                            yield f"\nError with Openai API: {str(e_openai)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                        else:
+                            yield (
+                                f"\nError with OpenAI-compatible provider '{request.provider}': {str(e_openai)}\n\n"
+                                "Please check that you have set the correct API key/base URL for this provider."
+                            )
                 elif request.provider == "bedrock":
                     try:
                         # Get the response and handle it properly using the previously created api_kwargs

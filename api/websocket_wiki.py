@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from typing import List, Optional, Dict, Any
 from urllib.parse import unquote
 
@@ -83,51 +84,70 @@ async def handle_websocket_chat(websocket: WebSocket):
                     logger.warning(f"Request exceeds recommended token limit ({tokens} > 7500)")
                     input_too_large = True
 
-        # Create a new RAG instance for this request
+        # Heuristic: structure-generation requests already include file tree + README in the prompt.
+        # Preparing embeddings/FAISS before generating the structure can add minutes of latency.
+        # If the request is explicitly asking for a <wiki_structure> XML block, skip retriever prep here.
+        structure_only_request = False
+        if request.messages and len(request.messages) > 0:
+            try:
+                structure_only_request = "<wiki_structure" in (request.messages[-1].content or "").lower()
+            except Exception:
+                structure_only_request = False
+
+        # Create a new RAG instance for this request.
+        # IMPORTANT: If embedding/RAG preparation fails, degrade gracefully and continue without retrieval.
+        request_rag = None
+        retriever_ready = False
         try:
             request_rag = RAG(provider=request.provider, model=request.model)
 
-            # Extract custom file filter parameters if provided
-            excluded_dirs = None
-            excluded_files = None
-            included_dirs = None
-            included_files = None
+            if structure_only_request:
+                logger.info("Structure-generation request detected; skipping retriever preparation")
+            else:
+                # Extract custom file filter parameters if provided
+                excluded_dirs = None
+                excluded_files = None
+                included_dirs = None
+                included_files = None
 
-            if request.excluded_dirs:
-                excluded_dirs = [unquote(dir_path) for dir_path in request.excluded_dirs.split('\n') if dir_path.strip()]
-                logger.info(f"Using custom excluded directories: {excluded_dirs}")
-            if request.excluded_files:
-                excluded_files = [unquote(file_pattern) for file_pattern in request.excluded_files.split('\n') if file_pattern.strip()]
-                logger.info(f"Using custom excluded files: {excluded_files}")
-            if request.included_dirs:
-                included_dirs = [unquote(dir_path) for dir_path in request.included_dirs.split('\n') if dir_path.strip()]
-                logger.info(f"Using custom included directories: {included_dirs}")
-            if request.included_files:
-                included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
-                logger.info(f"Using custom included files: {included_files}")
+                if request.excluded_dirs:
+                    excluded_dirs = [unquote(dir_path) for dir_path in request.excluded_dirs.split('\n') if dir_path.strip()]
+                    logger.info(f"Using custom excluded directories: {excluded_dirs}")
+                if request.excluded_files:
+                    excluded_files = [unquote(file_pattern) for file_pattern in request.excluded_files.split('\n') if file_pattern.strip()]
+                    logger.info(f"Using custom excluded files: {excluded_files}")
+                if request.included_dirs:
+                    included_dirs = [unquote(dir_path) for dir_path in request.included_dirs.split('\n') if dir_path.strip()]
+                    logger.info(f"Using custom included directories: {included_dirs}")
+                if request.included_files:
+                    included_files = [unquote(file_pattern) for file_pattern in request.included_files.split('\n') if file_pattern.strip()]
+                    logger.info(f"Using custom included files: {included_files}")
 
-            request_rag.prepare_retriever(request.repo_url, request.type, request.token, excluded_dirs, excluded_files, included_dirs, included_files)
-            logger.info(f"Retriever prepared for {request.repo_url}")
+                request_rag.prepare_retriever(
+                    request.repo_url,
+                    request.type,
+                    request.token,
+                    excluded_dirs,
+                    excluded_files,
+                    included_dirs,
+                    included_files,
+                )
+                retriever_ready = True
+                logger.info(f"Retriever prepared for {request.repo_url}")
         except ValueError as e:
             if "No valid documents with embeddings found" in str(e):
                 logger.error(f"No valid embeddings found: {str(e)}")
-                await websocket.send_text("Error: No valid document embeddings found. This may be due to embedding size inconsistencies or API errors during document processing. Please try again or check your repository content.")
-                await websocket.close()
-                return
+                logger.warning("Continuing without retrieval augmentation due to missing/invalid embeddings")
             else:
                 logger.error(f"ValueError preparing retriever: {str(e)}")
-                await websocket.send_text(f"Error preparing retriever: {str(e)}")
-                await websocket.close()
-                return
+                logger.warning("Continuing without retrieval augmentation due to retriever preparation error")
         except Exception as e:
             logger.error(f"Error preparing retriever: {str(e)}")
             # Check for specific embedding-related errors
             if "All embeddings should be of the same size" in str(e):
-                await websocket.send_text("Error: Inconsistent embedding sizes detected. Some documents may have failed to embed properly. Please try again.")
+                logger.warning("Continuing without retrieval augmentation due to inconsistent embedding sizes")
             else:
-                await websocket.send_text(f"Error preparing retriever: {str(e)}")
-            await websocket.close()
-            return
+                logger.warning("Continuing without retrieval augmentation due to retriever preparation error")
 
         # Validate request
         if not request.messages or len(request.messages) == 0:
@@ -189,11 +209,16 @@ async def handle_websocket_chat(websocket: WebSocket):
         # Get the query from the last message
         query = last_message.content
 
+        # Heuristic: if the user is asking for a <wiki_structure> block, we can
+        # close the socket as soon as we see the closing tag in the stream.
+        expects_wiki_structure_xml = "<wiki_structure" in (query or "").lower()
+        wiki_structure_end_tag = re.compile(r"</wiki_structure>", re.IGNORECASE)
+
         # Only retrieve documents if input is not too large
         context_text = ""
         retrieved_documents = None
 
-        if not input_too_large:
+        if not input_too_large and request_rag is not None and retriever_ready:
             try:
                 # If filePath exists, modify the query for RAG to focus on the file
                 rag_query = query
@@ -410,9 +435,10 @@ This file contains...
 
         # Format conversation history
         conversation_history = ""
-        for turn_id, turn in request_rag.memory().items():
-            if not isinstance(turn_id, int) and hasattr(turn, 'user_query') and hasattr(turn, 'assistant_response'):
-                conversation_history += f"<turn>\n<user>{turn.user_query.query_str}</user>\n<assistant>{turn.assistant_response.response_str}</assistant>\n</turn>\n"
+        if request_rag is not None:
+            for turn_id, turn in request_rag.memory().items():
+                if not isinstance(turn_id, int) and hasattr(turn, 'user_query') and hasattr(turn, 'assistant_response'):
+                    conversation_history += f"<turn>\n<user>{turn.user_query.query_str}</user>\n<assistant>{turn.assistant_response.response_str}</assistant>\n</turn>\n"
 
         # Create the prompt with context
         prompt = f"/no_think {system_prompt}\n\n"
@@ -437,7 +463,12 @@ This file contains...
 
         prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
 
-        model_config = get_model_config(request.provider, request.model)["model_kwargs"]
+        provider_model_config = get_model_config(request.provider, request.model)
+        model_config = provider_model_config["model_kwargs"]
+
+        # Providers that speak the OpenAI chat.completions protocol via our OpenAIClient wrapper.
+        # (e.g. DeepSeek is OpenAI-compatible but uses a different base_url/api_key.)
+        openai_compatible_providers = {"openai", "deepseek"}
 
         if request.provider == "ollama":
             prompt += " /no_think"
@@ -481,29 +512,33 @@ This file contains...
                 model_kwargs=model_kwargs,
                 model_type=ModelType.LLM
             )
-        elif request.provider == "openai":
-            logger.info(f"Using Openai protocol with model: {request.model}")
+        elif request.provider in openai_compatible_providers:
+            logger.info(
+                f"Using OpenAI-compatible protocol with provider '{request.provider}' and model: {request.model}"
+            )
 
-            # Check if an API key is set for Openai
-            if not OPENAI_API_KEY:
+            # For the native OpenAI provider we may rely on OPENAI_API_KEY.
+            # For other OpenAI-compatible providers (e.g. DeepSeek) the key/base_url are expected in initialize_kwargs.
+            initialize_kwargs = provider_model_config.get("initialize_kwargs") or {}
+            if request.provider == "openai" and not OPENAI_API_KEY and not initialize_kwargs.get("api_key"):
                 logger.warning("OPENAI_API_KEY not configured, but continuing with request")
-                # We'll let the OpenAIClient handle this and return an error message
 
-            # Initialize Openai client
-            model = OpenAIClient()
+            model_client_class = provider_model_config["model_client"]
+            model = (
+                model_client_class(**initialize_kwargs)
+                if initialize_kwargs
+                else model_client_class()
+            )
+
             model_kwargs = {
-                "model": request.model,
+                **model_config,
                 "stream": True,
-                "temperature": model_config["temperature"]
             }
-            # Only add top_p if it exists in the model config
-            if "top_p" in model_config:
-                model_kwargs["top_p"] = model_config["top_p"]
 
             api_kwargs = model.convert_inputs_to_api_kwargs(
                 input=prompt,
                 model_kwargs=model_kwargs,
-                model_type=ModelType.LLM
+                model_type=ModelType.LLM,
             )
         elif request.provider == "bedrock":
             logger.info(f"Using AWS Bedrock with model: {request.model}")
@@ -618,12 +653,13 @@ This file contains...
                     await websocket.send_text(error_msg)
                     # Close the WebSocket connection after sending the error message
                     await websocket.close()
-            elif request.provider == "openai":
+            elif request.provider in openai_compatible_providers:
                 try:
                     # Get the response and handle it properly using the previously created api_kwargs
-                    logger.info("Making Openai API call")
+                    logger.info("Making OpenAI-compatible API call")
                     response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
-                    # Handle streaming response from Openai
+                    # Handle streaming response from OpenAI-compatible providers
+                    recent_text = ""
                     async for chunk in response:
                         choices = getattr(chunk, "choices", [])
                         if len(choices) > 0:
@@ -632,11 +668,27 @@ This file contains...
                                 text = getattr(delta, "content", None)
                                 if text is not None:
                                     await websocket.send_text(text)
+                                    if expects_wiki_structure_xml:
+                                        recent_text += text
+                                        if len(recent_text) > 100_000:
+                                            recent_text = recent_text[-50_000:]
+                                        if wiki_structure_end_tag.search(recent_text):
+                                            logger.info("Detected </wiki_structure> in stream; closing WebSocket early")
+                                            break
                     # Explicitly close the WebSocket connection after the response is complete
                     await websocket.close()
                 except Exception as e_openai:
-                    logger.error(f"Error with Openai API: {str(e_openai)}")
-                    error_msg = f"\nError with Openai API: {str(e_openai)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                    logger.error(f"Error with OpenAI-compatible API: {str(e_openai)}")
+                    if request.provider == "openai":
+                        error_msg = (
+                            f"\nError with Openai API: {str(e_openai)}\n\n"
+                            "Please check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                        )
+                    else:
+                        error_msg = (
+                            f"\nError with OpenAI-compatible provider '{request.provider}': {str(e_openai)}\n\n"
+                            "Please check that you have set the correct API key/base URL for this provider."
+                        )
                     await websocket.send_text(error_msg)
                     # Close the WebSocket connection after sending the error message
                     await websocket.close()
@@ -772,7 +824,7 @@ This file contains...
                             logger.error(f"Error with OpenRouter API fallback: {str(e_fallback)}")
                             error_msg = f"\nError with OpenRouter API fallback: {str(e_fallback)}\n\nPlease check that you have set the OPENROUTER_API_KEY environment variable with a valid API key."
                             await websocket.send_text(error_msg)
-                    elif request.provider == "openai":
+                    elif request.provider in openai_compatible_providers:
                         try:
                             # Create new api_kwargs with the simplified prompt
                             fallback_api_kwargs = model.convert_inputs_to_api_kwargs(
@@ -782,16 +834,32 @@ This file contains...
                             )
 
                             # Get the response using the simplified prompt
-                            logger.info("Making fallback Openai API call")
+                            logger.info("Making fallback OpenAI-compatible API call")
                             fallback_response = await model.acall(api_kwargs=fallback_api_kwargs, model_type=ModelType.LLM)
 
                             # Handle streaming fallback_response from Openai
                             async for chunk in fallback_response:
-                                text = chunk if isinstance(chunk, str) else getattr(chunk, 'text', str(chunk))
-                                await websocket.send_text(text)
+                                choices = getattr(chunk, "choices", [])
+                                if len(choices) > 0:
+                                    delta = getattr(choices[0], "delta", None)
+                                    if delta is not None:
+                                        text = getattr(delta, "content", None)
+                                        if text is not None:
+                                            await websocket.send_text(text)
                         except Exception as e_fallback:
-                            logger.error(f"Error with Openai API fallback: {str(e_fallback)}")
-                            error_msg = f"\nError with Openai API fallback: {str(e_fallback)}\n\nPlease check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                            logger.error(
+                                f"Error with OpenAI-compatible API fallback: {str(e_fallback)}"
+                            )
+                            if request.provider == "openai":
+                                error_msg = (
+                                    f"\nError with Openai API fallback: {str(e_fallback)}\n\n"
+                                    "Please check that you have set the OPENAI_API_KEY environment variable with a valid API key."
+                                )
+                            else:
+                                error_msg = (
+                                    f"\nError with OpenAI-compatible provider '{request.provider}' fallback: {str(e_fallback)}\n\n"
+                                    "Please check that you have set the correct API key/base URL for this provider."
+                                )
                             await websocket.send_text(error_msg)
                     elif request.provider == "bedrock":
                         try:

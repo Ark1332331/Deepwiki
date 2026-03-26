@@ -1,6 +1,21 @@
 {
   "default_provider": "google",
   "providers": {
+    "deepseek": {
+      "client_class": "OpenAIClient",
+      "default_model": "deepseek-chat",
+      "supportsCustomModel": true,
+      "initialize_kwargs": {
+        "api_key": "${DEEPSEEK_API_KEY}",
+        "base_url": "${DEEPSEEK_API_BASE}"
+      },
+      "models": {
+        "deepseek-chat": {
+          "temperature": 0.7,
+          "top_p": 0.8
+        }
+      }
+    },
     "dashscope": {
       "default_model": "qwen-plus",
       "supportsCustomModel": true,

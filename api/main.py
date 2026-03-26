@@ -43,12 +43,17 @@ if is_development:
 
 import uvicorn
 
-# Check for required environment variables
-required_env_vars = ['GOOGLE_API_KEY', 'OPENAI_API_KEY']
-missing_vars = [var for var in required_env_vars if not os.environ.get(var)]
-if missing_vars:
-    logger.warning(f"Missing environment variables: {', '.join(missing_vars)}")
-    logger.warning("Some functionality may not work correctly without these variables.")
+# Check for common environment variables (provider-specific)
+# NOTE: Not all deployments need OPENAI_API_KEY/GOOGLE_API_KEY (e.g. DeepSeek/OpenRouter/Azure/Ollama/SiliconCloud).
+recommended_env_vars = ['GOOGLE_API_KEY', 'OPENAI_API_KEY']
+missing_recommended = [var for var in recommended_env_vars if not os.environ.get(var)]
+if missing_recommended:
+    logger.warning(f"Missing common environment variables: {', '.join(missing_recommended)}")
+    logger.warning(
+        "This may be OK depending on your selected providers. "
+        "For example, you can use DEEPSEEK_API_KEY (OpenAI-compatible), OPENROUTER_API_KEY, AZURE_OPENAI_API_KEY, "
+        "or Ollama/SiliconCloud embeddings instead."
+    )
 
 # Configure Google Generative AI
 import google.generativeai as genai
